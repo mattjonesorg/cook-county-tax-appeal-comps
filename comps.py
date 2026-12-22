@@ -51,6 +51,8 @@ SOURCE_FIELDS = [
     "tax_municipality_name", "NBHD", "BCLASS", "major_class_description",
     "LANDSF", "BLDGSQFT", "BLDGAGE", "bldg_const_desc",
     "CURRENTVALUE_TOTAL", "CURRENTVALUE_LAND", "CURRENTVALUE_BLDG", "current_value_desc",
+    # Used by condo.py for class 299 PINs.
+    "UNITNO", "neighborhood_code", "latitude", "longitude",
 ]
 
 COMP_FIELDS = [
@@ -577,6 +579,14 @@ def main():
     pin_dash = normalize_pin(args.pin)
     print(f"Looking up {pin_dash}...")
     source = fetch_source_property(pin_dash)
+
+    # Condo units and deeded parking spaces have no building square footage;
+    # condo.py appeals them on building sales and ownership share instead.
+    import condo
+    if condo.is_condo(source["attributes"]):
+        condo.run_condo(source, args)
+        return
+
     my_property = pd.DataFrame([source["attributes"]])
     my_property = add_per_sqft_columns(my_property)
 

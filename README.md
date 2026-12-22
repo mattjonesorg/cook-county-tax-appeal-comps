@@ -90,6 +90,60 @@ with `--out-dir`). For PIN `16-07-204-019-0000` that's:
 `output/` contains real property data and is gitignored -- it's never
 committed to this repo.
 
+## Condos and parking spaces (class 299)
+
+Give it a condo unit's PIN, or a deeded parking space's, the same way:
+
+```
+python3 comps.py <condo unit or parking space PIN>
+```
+
+The Assessor records no building square footage for a condo unit, so the
+house comparison above doesn't apply. Instead the Assessor values the whole
+condominium as one building and gives each PIN (every unit and every deeded
+parking space) a share of that value equal to its percentage of ownership.
+`condo.py` handles these PINs automatically and builds the case from:
+
+1. **Sales in your own building** (Assessor - Parcel Sales, last 3 years).
+   A unit sold with its parking space is one deed covering two PINs; the
+   tool groups them back into one sale. Each sale, divided by the ownership
+   share of what sold, implies a value for the whole building. If the
+   building's sales imply less than the Assessor's value, every PIN in it
+   is overvalued by the same proportion (**Overvaluation**).
+2. **Uniformity inside the building** -- whether your PIN is assessed at
+   the same value per 1% of ownership as every other PIN in it.
+3. **Uniformity with nearby buildings** -- the Assessor's current values as
+   a share of sale price, for condo sales within 0.5 miles in your Assessor
+   neighborhood, in buildings built within 15 years of yours. Prices move
+   year to year while the assessment stays put, so each sale in your
+   building is compared only with nearby sales from the same year. If your
+   building is assessed noticeably closer to its sale prices than its
+   neighbors are, that's a **Lack of Uniformity** case.
+
+Ownership shares, parking flags and year built come from the Assessor's
+Condominium Unit Characteristics dataset. If none of these arguments holds
+up, `*-appeal-form-answers.txt` says plainly not to file, and warns you if
+sales in your building came in *above* the Assessor's value (the Board of
+Review can raise an assessment as well as lower it).
+
+A deeded parking space has its own PIN; run the tool for it too. The same
+building value applies to every PIN in the condominium, so the evidence is
+the same.
+
+Condo output replaces the comparables CSVs with:
+
+- `<PIN>-building-units.csv` -- every PIN in the condominium, with its
+  ownership share, value, and assessed value per 1% of ownership
+- `<PIN>-building-sales.csv` -- arm's-length sales in the building and the
+  building value each implies
+- `<PIN>-neighborhood-sales.csv` -- the nearby condo sales compared against
+  (skipped with `--no-enrich`)
+
+The notes, form answers, comparable-PINs list and narrative PDF are written
+as for a house. In the filer, condos have no "Comparables Select" step from
+this tool: attach the building sales (and neighborhood sales, if cited)
+instead.
+
 ## Filing your appeal
 
 Once you have the output files, file at
