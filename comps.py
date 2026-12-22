@@ -228,6 +228,14 @@ def add_evidence_score(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def was_reduced_on_appeal(row: pd.Series) -> bool:
+    """True when the comp's ever_reduced_at_bor flag is set. The flag may be a
+    Python bool, a numpy bool (when every comp had an appeal record to merge)
+    or missing (NaN/None), so `is True` isn't enough."""
+    value = row.get("ever_reduced_at_bor")
+    return bool(pd.notna(value) and value)
+
+
 def _compare(value, reference, unit, higher_word, lower_word) -> str:
     diff = value - reference
     if diff == 0:
@@ -245,7 +253,7 @@ def similarity_phrase(comp: pd.Series, mine: pd.Series) -> str:
 
 def format_comp_line(row: pd.Series, my_property: pd.Series) -> str:
     tags = []
-    if row.get("ever_reduced_at_bor") is True:
+    if was_reduced_on_appeal(row):
         tags.append(f"reduced on appeal in {int(row['last_appeal_year'])}")
     implied_assessed = row.get("last_sale_price")
     if pd.notna(implied_assessed):
@@ -550,7 +558,7 @@ def build_comparables_tab_guidance(building_comps: pd.DataFrame, top_n: int = 5)
         lines.append("(No comps to suggest -- see the note above.)")
         return "\n".join(lines)
     for i, (_, row) in enumerate(building_comps.head(top_n).iterrows(), start=1):
-        tag = " -- reduced on appeal" if row.get("ever_reduced_at_bor") is True else ""
+        tag = " -- reduced on appeal" if was_reduced_on_appeal(row) else ""
         lines.append(f"{i}. {row['PIN14_dash']} ({row['street_address']}){tag}")
     return "\n".join(lines)
 
@@ -659,7 +667,7 @@ def main():
             fetch_ground_photo(subj["PIN14"]),
         ))
         for _, row in building_comps.head(MAX_COMPARABLE_PINS).iterrows():
-            tag = " [reduced on appeal]" if row.get("ever_reduced_at_bor") is True else ""
+            tag = " [reduced on appeal]" if was_reduced_on_appeal(row) else ""
             photo_rows.append((
                 f"{row['PIN14_dash']} ({row['street_address']}) -- "
                 f"${row['building_value_per_square_foot']:.2f}/sqft{tag}",
