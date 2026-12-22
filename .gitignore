@@ -8,3 +8,8 @@ __pycache__/
 
 # Tooling artifacts
 .playwright-mcp/
+
+# Local virtual environment
+.venv/
+.coverage
+.pytest_cache/

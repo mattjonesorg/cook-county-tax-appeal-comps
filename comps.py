@@ -51,6 +51,8 @@ SOURCE_FIELDS = [
     "tax_municipality_name", "NBHD", "BCLASS", "major_class_description",
     "LANDSF", "BLDGSQFT", "BLDGAGE", "bldg_const_desc",
     "CURRENTVALUE_TOTAL", "CURRENTVALUE_LAND", "CURRENTVALUE_BLDG", "current_value_desc",
+    # Used by condo.py for class 299 PINs.
+    "UNITNO", "neighborhood_code", "latitude", "longitude",
 ]
 
 COMP_FIELDS = [
@@ -226,6 +228,14 @@ def add_evidence_score(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def was_reduced_on_appeal(row: pd.Series) -> bool:
+    """True when the comp's ever_reduced_at_bor flag is set. The flag may be a
+    Python bool, a numpy bool (when every comp had an appeal record to merge)
+    or missing (NaN/None), so `is True` isn't enough."""
+    value = row.get("ever_reduced_at_bor")
+    return bool(pd.notna(value) and value)
+
+
 def _compare(value, reference, unit, higher_word, lower_word) -> str:
     diff = value - reference
     if diff == 0:
@@ -243,7 +253,7 @@ def similarity_phrase(comp: pd.Series, mine: pd.Series) -> str:
 
 def format_comp_line(row: pd.Series, my_property: pd.Series) -> str:
     tags = []
-    if row.get("ever_reduced_at_bor") is True:
+    if was_reduced_on_appeal(row):
         tags.append(f"reduced on appeal in {int(row['last_appeal_year'])}")
     implied_assessed = row.get("last_sale_price")
     if pd.notna(implied_assessed):
@@ -548,9 +558,70 @@ def build_comparables_tab_guidance(building_comps: pd.DataFrame, top_n: int = 5)
         lines.append("(No comps to suggest -- see the note above.)")
         return "\n".join(lines)
     for i, (_, row) in enumerate(building_comps.head(top_n).iterrows(), start=1):
-        tag = " -- reduced on appeal" if row.get("ever_reduced_at_bor") is True else ""
+        tag = " -- reduced on appeal" if was_reduced_on_appeal(row) else ""
         lines.append(f"{i}. {row['PIN14_dash']} ({row['street_address']}){tag}")
     return "\n".join(lines)
+
+
+def write_house_filing_prompt(path: Path, my_property: pd.Series, year: str,
+                              building_comps: pd.DataFrame, land_comps: pd.DataFrame,
+                              percentile: float, pdf_path: Path, pins_list_path: Path,
+                              decision=None) -> Path:
+    from filing_prompt import RESIDENTIAL_FILING, FilingPlan, write_filing_prompt
+    values = suggest_target_values(my_property, building_comps, land_comps, percentile=percentile)
+    desired = decision.desired_mv if decision else values["desired_market_value"]
+    reasons = [("Lack of Uniformity/Comparables", UNIFORMITY_EXPLANATION)]
+    if has_sale_evidence(building_comps) or has_sale_evidence(land_comps):
+        reasons.append(("Overvaluation", OVERVALUATION_EXPLANATION))
+    return write_filing_prompt(path, FilingPlan(
+        pin_dash=my_property["PIN14_dash"],
+        address=f"{my_property['street_address']}, {my_property['city_state_zip']}",
+        year=(decision.year if decision and decision.year else year),
+        current_market_value=values["current_market_value"],
+        desired_market_value=round(desired),
+        reasons=reasons,
+        property_use="Single Family",
+        attachments=[("Appeal Narrative", pdf_path), ("Comparable Property PIN(s)", pins_list_path)],
+        comparables_to_select=building_comps.head(5)["PIN14_dash"].tolist(),
+        filing_type=(decision.filing_type if decision and decision.filing_type else RESIDENTIAL_FILING),
+    ))
+
+
+def house_research_facts(my_property: pd.Series, year: str, building_comps: pd.DataFrame,
+                         land_comps: pd.DataFrame, percentile: float, page_facts: dict) -> dict:
+    """What the research prompt tells the assistant about a house."""
+    has_case = not (building_comps.empty and land_comps.empty)
+    values = suggest_target_values(my_property, building_comps, land_comps, percentile=percentile)
+    return {
+        "today": str(pd.Timestamp.now().date()),
+        "pin": my_property["PIN14_dash"],
+        "property": {
+            "class": my_property["BCLASS"], "kind": "house (class 2 residential)",
+            "township": my_property.get("township_name"),
+            "assessor_neighborhood": my_property.get("NBHD"),
+            "building_sqft": my_property["BLDGSQFT"], "land_sqft": my_property["LANDSF"],
+            "building_age": my_property["BLDGAGE"], "construction": my_property["bldg_const_desc"],
+            "tax_code": page_facts.get("tax_code"),
+        },
+        "current_assessment": {
+            "tax_year": year, "stage": my_property.get("current_value_desc"),
+            "market_value": values["current_market_value"],
+            "assessed_value": my_property["CURRENTVALUE_TOTAL"],
+        },
+        "tool_analysis": {
+            "arguments_found": (["comparable_uniformity"]
+                                + (["comparable_sales"] if has_sale_evidence(building_comps)
+                                   or has_sale_evidence(land_comps) else [])) if has_case else [],
+            "recommended": has_case,
+            "desired_market_value": round(values["desired_market_value"]) if has_case else None,
+            "cheaper_comparables": [
+                {"pin": r["PIN14_dash"], "building_value_per_sqft": round(r["building_value_per_square_foot"], 2),
+                 "reduced_on_appeal": was_reduced_on_appeal(r)}
+                for _, r in building_comps.head(MAX_COMPARABLE_PINS).iterrows()],
+        },
+        "exemptions_by_year": page_facts.get("exemptions"),
+        "next_reassessment": page_facts.get("next_reassessment"),
+    }
 
 
 def main():
@@ -567,16 +638,47 @@ def main():
                               "starting ask than the median); higher is more conservative, "
                               "lower is more aggressive but leans on fewer/more extreme comps; "
                               "50 = median, 0 = the single lowest comp.")
+    parser.add_argument("--with-pin", action="append", default=[], metavar="PIN",
+                         help="Another PIN of the same property to file on the same appeal "
+                              "(e.g. a condo's deeded parking space). Repeatable. Condo PINs only.")
     parser.add_argument("--no-photos", action="store_true",
                          help="Skip fetching Cook County assessor field photos for the narrative "
                               "PDF (faster; the PDF still gets built, just text-only)")
+    parser.add_argument("--research", metavar="FILE",
+                         help="The JSON reply to <PIN>-research-prompt.md from any chat assistant. "
+                              "Checked strictly; it can only make the result more cautious.")
+    parser.add_argument("--accept-research-value", action="store_true",
+                         help="Use the research's Desired Market Value even when it's lower than "
+                              "the county data supports.")
     args = parser.parse_args()
     if not 0 <= args.target_percentile <= 100:
         parser.error("--target-percentile must be between 0 and 100")
 
     pin_dash = normalize_pin(args.pin)
+    args.research_data = None
+    if args.research:
+        from research import ResearchError, load_research
+        try:
+            args.research_data = load_research(Path(args.research), pin_dash)
+        except (ResearchError, OSError) as e:
+            problems = getattr(e, "problems", [str(e)])
+            print(f"The research file {args.research} can't be used:", file=sys.stderr)
+            for problem in problems:
+                print(f"  * {problem}", file=sys.stderr)
+            sys.exit(2)
     print(f"Looking up {pin_dash}...")
     source = fetch_source_property(pin_dash)
+
+    # Condo units and deeded parking spaces have no building square footage;
+    # condo.py appeals them on building sales and ownership share instead.
+    import condo
+    if condo.is_condo(source["attributes"]):
+        condo.run_condo(source, args)
+        return
+    if args.with_pin:
+        print("  warning: --with-pin is only used for condominium PINs; ignoring it",
+              file=sys.stderr)
+
     my_property = pd.DataFrame([source["attributes"]])
     my_property = add_per_sqft_columns(my_property)
 
@@ -587,7 +689,11 @@ def main():
         sys.exit(1)
     comparables = add_per_sqft_columns(pd.DataFrame(comps_raw))
 
+    page_facts = {}
     if not args.no_enrich:
+        from research import fetch_assessor_page_facts
+        print("Reading exemptions from the Assessor's PIN page...")
+        page_facts = fetch_assessor_page_facts(source["attributes"]["PIN14"])
         all_pins = comparables["PIN14"].tolist() + [source["attributes"]["PIN14"]]
         try:
             print("Checking recent sales (Assessor - Parcel Sales)...")
@@ -649,7 +755,7 @@ def main():
             fetch_ground_photo(subj["PIN14"]),
         ))
         for _, row in building_comps.head(MAX_COMPARABLE_PINS).iterrows():
-            tag = " [reduced on appeal]" if row.get("ever_reduced_at_bor") is True else ""
+            tag = " [reduced on appeal]" if was_reduced_on_appeal(row) else ""
             photo_rows.append((
                 f"{row['PIN14_dash']} ({row['street_address']}) -- "
                 f"${row['building_value_per_square_foot']:.2f}/sqft{tag}",
@@ -660,6 +766,37 @@ def main():
 
     pdf_path = out_dir / f"{pin_slug}-appeal-narrative.pdf"
     build_narrative_pdf(pdf_path, pin_dash, narrative, photo_rows)
+
+    import research
+    facts = house_research_facts(my_property.iloc[0], year, building_comps, land_comps,
+                                 args.target_percentile, page_facts)
+    research_prompt_path = research.write_research_prompt(
+        out_dir / f"{pin_slug}-research-prompt.md", facts)
+
+    decision = None
+    if args.research_data:
+        values = suggest_target_values(my_property.iloc[0], building_comps, land_comps,
+                                       percentile=args.target_percentile)
+        decision = research.apply_research(
+            args.research_data, arguments=facts["tool_analysis"]["arguments_found"],
+            recommended=facts["tool_analysis"]["recommended"],
+            current_mv=values["current_market_value"], desired_mv=values["desired_market_value"],
+            accept_lower_value=args.accept_research_value)
+        review = research.review_text(decision, args.research_data)
+        (out_dir / f"{pin_slug}-research-review.txt").write_text(review + "\n")
+        form_answers_path.write_text(review + "\n\n" + form_answers + "\n")
+        form_answers = review + "\n\n" + form_answers
+
+    prompt_path = None
+    if not (building_comps.empty and land_comps.empty) and (decision is None or decision.allow_filing_prompt):
+        prompt_path = write_house_filing_prompt(
+            out_dir / f"{pin_slug}-claude-filing-prompt.md", my_property.iloc[0], year,
+            building_comps, land_comps, args.target_percentile, pdf_path, pins_list_path,
+            decision)
+    else:
+        from filing_prompt import remove_stale_prompt
+        remove_stale_prompt(out_dir / f"{pin_slug}-claude-filing-prompt.md",
+                            "this run doesn't support filing")
 
     print(f"\n{len(comparables)} comparable properties found within {SEARCH_RADIUS_MILES} mi "
           f"(same class {source['attributes']['BCLASS']}, township, neighborhood, construction).")
@@ -672,7 +809,11 @@ def main():
           f"  {narrative_path}\n"
           f"  {form_answers_path}\n"
           f"  {pins_list_path}\n"
-          f"  {pdf_path}")
+          f"  {pdf_path}"
+          + f"\n  {research_prompt_path}  <- paste into any chat assistant with web access; "
+            "save its JSON reply and rerun with --research"
+          + (f"\n  {prompt_path}  <- paste into Claude Desktop to fill in the filer in Chrome"
+             if prompt_path else ""))
     print(f"\n{form_answers}")
     print(f"\n{narrative}")
 
