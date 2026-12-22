@@ -1,0 +1,6 @@
+requests
+pandas
+reportlab
+Pillow
+pytest
+pytest-cov

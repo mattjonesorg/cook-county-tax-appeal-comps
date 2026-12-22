@@ -11,3 +11,5 @@ __pycache__/
 
 # Local virtual environment
 .venv/
+.coverage
+.pytest_cache/

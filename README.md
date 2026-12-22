@@ -144,6 +144,17 @@ as for a house. In the filer, condos have no "Comparables Select" step from
 this tool: attach the building sales (and neighborhood sales, if cited)
 instead.
 
+## Tests
+
+```
+pip install -r requirements-dev.txt
+pytest
+```
+
+The tests are unit tests only: every county API call is mocked with made-up
+data, so they run offline in about a second, and any unmocked network call
+fails the test. `pytest` reports line coverage and fails below 80%.
+
 ## Filing your appeal
 
 Once you have the output files, file at
