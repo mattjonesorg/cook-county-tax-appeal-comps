@@ -516,6 +516,12 @@ def condo_run(monkeypatch, tmp_path):
     monkeypatch.setattr(condo, "fetch_appeal_history", lambda pins: pd.DataFrame({
         "PIN14": [SUBJECT], "last_appeal_year": [2025], "last_appeal_result": ["No Change"],
         "ever_reduced_at_bor": [False]}))
+    monkeypatch.setattr(condo.research, "fetch_assessor_page_facts", lambda pin: {
+        "exemptions": {2025: {"Homeowner": "Yes", "Senior": "N/A"}, 2024: {"Homeowner": "N/A", "Senior": "N/A"}},
+        "tax_code": "99001", "next_reassessment": 2027})
+    monkeypatch.setattr(condo.research, "fetch_building_appeal_history", lambda pins: [
+        {"body": "assessor", "tax_year": 2024, "case": "C1", "pins": 5, "assessed_before": 105000.0,
+         "assessed_after": 100000.0, "pct_change": -0.0476, "result": "change", "represented": True}])
     photos = []
     monkeypatch.setattr(condo, "fetch_ground_photo",
                         lambda pin: photos.append(pin) or (jpeg_bytes(200, 150) if pin.endswith("0000") else None))
@@ -560,7 +566,7 @@ def test_run_condo_with_no_building_sales(condo_run, monkeypatch, tmp_path):
     monkeypatch.setattr(condo, "fetch_appeal_history", lambda pins: pd.DataFrame())
     monkeypatch.setattr(condo, "analyze", lambda *a: {
         "share": 0.3, "current_mv": 300000, "assessor_building_value": 1e6, "cases": [],
-        "recommended": False, "sales_above_assessment": False})
+        "recommended": False, "sales_above_assessment": False, "n_units": 3, "weak_at_bor": False})
     out = condo_run(no_photos=True) / "output" / "2026"
     assert "No sales in the building" in (out / f"{SUBJECT}-comparable-pins.txt").read_text()
 
@@ -730,3 +736,101 @@ def test_run_condo_with_related_pin(condo_run, monkeypatch, tmp_path):
     condo.run_condo({"attributes": subject_attrs(), "geometry": {}}, args)
     prompt = (tmp_path / "output" / "2026" / f"{SUBJECT}-claude-filing-prompt.md").read_text()
     assert f"**{dash(PARK_2)}** (parking space P2)" in prompt
+
+
+# --- research ----------------------------------------------------------------
+
+def test_run_condo_writes_research_prompt_and_context(condo_run):
+    import json
+    out = condo_run(no_photos=True) / "output" / "2026"
+    prompt = (out / f"{SUBJECT}-research-prompt.md").read_text()
+    facts = json.loads(prompt.split("```json\n", 1)[1].split("\n```", 1)[0])
+    assert facts["tool_analysis"]["recommended"] is True
+    assert facts["tool_analysis"]["arguments_found"] == ["neighborhood_uniformity"]
+    assert facts["property"]["units_in_building"] == 3
+    assert facts["building_appeal_history"][0]["case"] == "C1"
+    answers = (out / f"{SUBJECT}-appeal-form-answers.txt").read_text()
+    assert "=== Your building's appeal history ===" in answers
+    assert "Ask the association" in answers
+    assert "  2025: Homeowner" in answers
+    assert "Next scheduled reassessment: 2027." in answers
+
+
+def test_context_lines_flags_a_missing_homeowner_exemption():
+    lines = condo.context_lines({"exemptions": {2025: {"Homeowner": "N/A"}}}, [], 5)
+    assert any("No homeowner exemption" in ln for ln in lines)
+    assert condo.context_lines({}, [], 5) == []
+
+
+def test_run_condo_applies_research(condo_run, tmp_path):
+    from test_research import reply
+    data = reply(pin=dash(SUBJECT))
+    data["filing_windows"][0].update(opens="2000-01-01", closes="2999-01-01")
+    data["researched_on"] = str(pd.Timestamp.now().date())
+    # enrich on: the fixture's nearby sales give a neighborhood uniformity case
+    args = argparse.Namespace(no_enrich=False, no_photos=True, out_dir=None, target_percentile=25,
+                              with_pin=[dash(PARK_1)], research_data=data, accept_research_value=False)
+    condo.run_condo({"attributes": subject_attrs(), "geometry": {}}, args)
+    out = tmp_path / "output" / "2026"
+    prompt = (out / f"{SUBJECT}-claude-filing-prompt.md").read_text()
+    assert '"Condo/Coop Assessment Appeal (2027)"' in prompt
+    assert (out / f"{SUBJECT}-research-review.txt").read_text().startswith("=== Research review")
+
+
+def test_run_condo_research_blocks_and_keeps_value_when_not_recommended(condo_run, monkeypatch, tmp_path):
+    from test_research import reply
+    monkeypatch.setattr(condo, "fetch_neighborhood_sales",
+                        lambda subject, pins, year, built: make_nbhd_sales({2025: [0.92] * 5}))
+    data = reply(pin=dash(SUBJECT))
+    args = argparse.Namespace(no_enrich=False, no_photos=True, out_dir=None, target_percentile=25,
+                              with_pin=[], research_data=data, accept_research_value=False)
+    condo.run_condo({"attributes": subject_attrs(), "geometry": {}}, args)
+    out = tmp_path / "output" / "2026"
+    assert not (out / f"{SUBJECT}-claude-filing-prompt.md").exists()
+    assert "research can't change that" in (out / f"{SUBJECT}-research-review.txt").read_text()
+
+
+def test_run_condo_continues_when_building_history_fails(condo_run, monkeypatch, capsys):
+    def fail(pins):
+        raise requests.ConnectionError("down")
+    monkeypatch.setattr(condo.research, "fetch_building_appeal_history", fail)
+    condo_run(no_photos=True)
+    assert "building appeal history lookup failed" in capsys.readouterr().err
+
+
+def test_run_condo_removes_stale_prompts_for_itself_and_related_pins(condo_run, monkeypatch, tmp_path):
+    out = tmp_path / "output" / "2026"
+    out.mkdir(parents=True)
+    for pin in (SUBJECT, PARK_1):
+        (out / f"{pin}-claude-filing-prompt.md").write_text("from an earlier run")
+    monkeypatch.setattr(condo, "fetch_neighborhood_sales",
+                        lambda subject, pins, year, built: make_nbhd_sales({2025: [0.92] * 5}))
+    args = argparse.Namespace(no_enrich=False, no_photos=True, out_dir=None, target_percentile=25,
+                              with_pin=[PARK_1])
+    condo.run_condo({"attributes": subject_attrs(), "geometry": {}}, args)
+    assert not (out / f"{SUBJECT}-claude-filing-prompt.md").exists()
+    assert not (out / f"{PARK_1}-claude-filing-prompt.md").exists()
+
+
+def test_run_condo_with_related_pin_replaces_its_separate_prompt(condo_run, tmp_path):
+    out = tmp_path / "output" / "2026"
+    out.mkdir(parents=True)
+    (out / f"{PARK_1}-claude-filing-prompt.md").write_text("separate filing")
+    args = argparse.Namespace(no_enrich=False, no_photos=True, out_dir=None, target_percentile=25,
+                              with_pin=[PARK_1])
+    condo.run_condo({"attributes": subject_attrs(), "geometry": {}}, args)
+    assert (out / f"{SUBJECT}-claude-filing-prompt.md").exists()      # the combined appeal
+    assert not (out / f"{PARK_1}-claude-filing-prompt.md").exists()
+
+
+def test_run_condo_research_savings_include_related_pins(condo_run, tmp_path):
+    from test_research import reply
+    data = reply(pin=dash(SUBJECT))
+    data["filing_windows"][0].update(opens="2000-01-01", closes="2999-01-01")
+    data["researched_on"] = str(pd.Timestamp.now().date())
+    args = argparse.Namespace(no_enrich=False, no_photos=True, out_dir=None, target_percentile=25,
+                              with_pin=[PARK_1], research_data=data, accept_research_value=False)
+    condo.run_condo({"attributes": subject_attrs(), "geometry": {}}, args)
+    review = (tmp_path / "output" / "2026" / f"{SUBJECT}-research-review.txt").read_text()
+    assert "Estimated tax saving for this PIN if granted" in review
+    assert "With the other PIN(s) on this appeal: about $" in review

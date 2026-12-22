@@ -172,6 +172,16 @@ you entered and anything that looked off.
 """
 
 
+def remove_stale_prompt(path: Path, why: str) -> bool:
+    """Delete a filing prompt an earlier run left behind, so nobody pastes
+    instructions this run no longer stands behind."""
+    if path.exists():
+        path.unlink()
+        print(f"  removed {path}: {why}")
+        return True
+    return False
+
+
 def write_filing_prompt(path: Path, plan: FilingPlan) -> Path:
     path.write_text(build_filing_prompt(plan))
     return path

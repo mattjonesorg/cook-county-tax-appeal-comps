@@ -171,6 +171,50 @@ as for a house. In the filer, condos have no "Comparables Select" step from
 this tool: attach the building sales (and neighborhood sales, if cited)
 instead.
 
+## Researching before you file
+
+County data says whether your assessment is out of line. It doesn't say
+whether a filing window is open, which arguments the Assessor or the Board
+of Review currently accepts for your kind of property, or what an appeal
+would save you. For that, each run also writes `<PIN>-research-prompt.md`:
+
+1. Paste it into any chat assistant that can search the web (Claude,
+   ChatGPT, Gemini -- the prompt is the same for all of them). It carries
+   everything the tool established and asks for current filing windows,
+   accepted arguments, required documents, the tax rate and equalization
+   factor, market direction and a recommendation, each with source URLs,
+   as one JSON object in a fixed shape.
+2. Save the reply to a file (the whole reply is fine; the JSON block is
+   pulled out of it).
+3. Rerun with it:
+
+   ```
+   python3 comps.py <PIN> --research reply.json
+   ```
+
+The reply is checked strictly first: every field's type and allowed values,
+real dates, and at least one http(s) source for every claim. If anything is
+off, the run stops and lists every problem, so you can ask the assistant to
+fix them.
+
+Research can only make the result more cautious or fill in what the county
+data didn't know. It can stop the filing prompt (window closed or not yet
+open, a "don't file", "wait" or "get an appraisal" verdict, or the Assessor
+rejecting every argument the case rests on), add warnings, set the tax year
+and filing type the filing prompt uses, and estimate the yearly tax saving
+from the rate and factor it found. It can't turn a "don't file" into a
+"file". If it suggests a *higher* Desired Market Value, that's used; a
+*lower* one is only shown, unless you pass `--accept-research-value`. The
+outcome, with every source cited, goes in `<PIN>-research-review.txt` and
+at the top of the form answers.
+
+Two more things come from the county directly, without research: the
+exemptions on your PIN (read from the Assessor's public PIN page) and, for
+condos, the building's appeal history at the Assessor and the Board of
+Review. If every PIN in your building has been appealed together by an
+attorney, that's usually the condo association -- worth asking about before
+you file on your own.
+
 ## Letting Claude fill in the filer
 
 When there's a case to make, the tool also writes

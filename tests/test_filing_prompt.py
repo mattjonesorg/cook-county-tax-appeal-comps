@@ -82,3 +82,12 @@ def test_prompt_puts_additional_pins_on_the_same_appeal():
     assert "Combined: county value about $420,000, desired 368,000" in text
     assert "On Additional PINs, add the other PIN(s)" in text
     assert "or 368,000 if it asks for one combined figure" in text
+
+
+def test_remove_stale_prompt(tmp_path, capsys):
+    path = tmp_path / "old.md"
+    assert filing_prompt.remove_stale_prompt(path, "why") is False
+    path.write_text("old")
+    assert filing_prompt.remove_stale_prompt(path, "no longer supported") is True
+    assert not path.exists()
+    assert "no longer supported" in capsys.readouterr().out

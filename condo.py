@@ -32,7 +32,9 @@ from pathlib import Path
 import pandas as pd
 import requests
 
-from filing_prompt import CONDO_FILING, FilingPlan, write_filing_prompt
+import research
+
+from filing_prompt import CONDO_FILING, FilingPlan, remove_stale_prompt, write_filing_prompt
 from comps import (
     AGE_TOLERANCE_YEARS,
     FORM_TEXT_FIELD_MAX_CHARS,
@@ -366,7 +368,7 @@ def analyze(subject: dict, building: pd.DataFrame, building_sales: pd.DataFrame,
     if result["cases"]:
         best = min(result["cases"], key=lambda c: c["desired_mv"])
         result["desired_mv"] = best["desired_mv"]
-        result["recommended"] = best["desired_mv"] < current_mv
+        result["recommended"] = bool(best["desired_mv"] < current_mv)
     else:
         result["recommended"] = False
     n_units = int((~building["is_parking_space"] & ~building["is_common_area"]).sum())
@@ -517,7 +519,7 @@ def condo_reasons(kinds: set[str]) -> list[tuple[str, str]]:
 
 
 def write_condo_filing_prompt(path: Path, subject: dict, a: dict, out_dir: Path, slug: str,
-                              wrote_neighborhood: bool) -> Path:
+                              wrote_neighborhood: bool, decision=None) -> Path:
     kinds = {c["kind"] for c in a["cases"]}
     attachments = [
         ("Appeal Narrative", out_dir / f"{slug}-appeal-narrative.pdf"),
@@ -535,7 +537,8 @@ def write_condo_filing_prompt(path: Path, subject: dict, a: dict, out_dir: Path,
     return write_filing_prompt(path, FilingPlan(
         pin_dash=subject["PIN14_dash"],
         address=f"{subject['street_address']}{unit}, {subject.get('city_state_zip') or ''}".rstrip(", "),
-        year=assessment_year(subject.get("current_value_desc")),
+        year=(decision.year if decision and decision.year
+              else assessment_year(subject.get("current_value_desc"))),
         current_market_value=a["current_mv"],
         desired_market_value=round(a["desired_mv"]),
         reasons=condo_reasons(kinds),
@@ -543,10 +546,82 @@ def write_condo_filing_prompt(path: Path, subject: dict, a: dict, out_dir: Path,
                      "if there isn't one, ask me",
         attachments=attachments,
         notes=notes,
-        filing_type=CONDO_FILING,
+        filing_type=(decision.filing_type if decision and decision.filing_type else CONDO_FILING),
         additional_pins=[(r["pin_dash"], r["label"], r["current_mv"], round(r["desired_mv"]))
                          for r in a["related"]],
     ))
+
+
+def condo_research_facts(subject: dict, chars: dict, building: pd.DataFrame,
+                         building_sales: pd.DataFrame, a: dict, page_facts: dict,
+                         history: list[dict]) -> dict:
+    """What the research prompt tells the assistant about a condo PIN."""
+    parking = str(chars.get("is_parking_space")).lower() == "true"
+    built = pd.to_numeric(chars.get("char_yrblt"), errors="coerce")
+    return {
+        "today": str(pd.Timestamp.now().date()),
+        "pin": subject["PIN14_dash"],
+        "property": {
+            "class": subject["BCLASS"],
+            "kind": "deeded condominium parking space" if parking else "residential condominium unit",
+            "township": subject.get("township_name"),
+            "assessor_neighborhood": subject.get("neighborhood_code"),
+            "tax_code": page_facts.get("tax_code"),
+            "year_built": None if pd.isna(built) else int(built),
+            "units_in_building": a["n_units"], "pins_in_building": len(building),
+            "ownership_share_percent": round(a["share"] * 100, 4),
+        },
+        "current_assessment": {
+            "tax_year": int(chars["year"]), "stage": subject.get("current_value_desc"),
+            "market_value": a["current_mv"], "assessed_value": subject["CURRENTVALUE_TOTAL"],
+            "assessor_value_of_whole_building": a["assessor_building_value"],
+        },
+        "other_pins_on_this_appeal": [{"pin": r["pin_dash"], "label": r["label"],
+                                       "market_value": r["current_mv"]} for r in a["related"]],
+        "tool_analysis": {
+            "arguments_found": [research.CONDO_CASE_ARGUMENTS[c["kind"]] for c in a["cases"]],
+            "recommended": a["recommended"],
+            "desired_market_value": round(a["desired_mv"]) if a["recommended"] else None,
+            "weak_at_board_of_review": a["weak_at_bor"],
+            "sales_in_building_above_assessment": a["sales_above_assessment"],
+            "building_sales": [
+                {"date": str(r["sale_date"].date()), "price": r["sale_price"],
+                 "ownership_share_percent": round(r["ownership_share"] * 100, 4),
+                 "implied_building_value": round(r["implied_building_value"]),
+                 "assessor_value_as_share_of_price": round(r["assessment_to_sale_ratio"], 3)}
+                for _, r in building_sales.iterrows()],
+            "nearby_buildings_relative_assessment": (round(a["relative_ratio"], 3)
+                                                     if "relative_ratio" in a else None),
+        },
+        "exemptions_by_year": page_facts.get("exemptions"),
+        "next_reassessment": page_facts.get("next_reassessment"),
+        "building_appeal_history": history,
+    }
+
+
+def context_lines(page_facts: dict, history: list[dict], n_pins: int) -> list[str]:
+    """Background for the person filing: exemptions and the building's own
+    appeal record. Not evidence, so it stays out of the narrative."""
+    lines = []
+    if history:
+        lines += ["", "=== Your building's appeal history ===", ""]
+        lines += research.history_lines(history, n_pins)
+        if any(h["pins"] == n_pins and h["represented"] for h in history):
+            lines += ["",
+                      "Every PIN in the building has been appealed together by an attorney or tax "
+                      "representative -- usually for the condo association. Ask the association "
+                      "whether it's appealing this year before filing on your own: your appeal "
+                      "would sit beside theirs, on the same evidence."]
+    if page_facts.get("exemptions"):
+        lines += ["", "=== Exemptions on this PIN (from the Assessor's PIN page) ===", ""]
+        lines += research.exemption_lines(page_facts["exemptions"])
+        latest = page_facts["exemptions"][max(page_facts["exemptions"])]
+        if latest.get("Homeowner") != "Yes":
+            lines += ["", "No homeowner exemption in the latest year. If this is your home, "
+                          "applying for it is often worth more than an appeal."]
+    if page_facts.get("next_reassessment"):
+        lines += ["", f"Next scheduled reassessment: {page_facts['next_reassessment']}."]
+    return lines
 
 
 def build_condo_form_answers(subject: dict, chars: dict, building_sales: pd.DataFrame,
@@ -722,7 +797,16 @@ def run_condo(source: dict, args) -> None:
     building_sales = fetch_building_sales(building, year)
 
     nbhd_sales = None
+    page_facts, history = {}, []
     if not args.no_enrich:
+        print("Reading exemptions from the Assessor's PIN page...")
+        page_facts = research.fetch_assessor_page_facts(subject["PIN14"])
+        try:
+            print("Checking the building's appeal history (Assessor and Board of Review)...")
+            history = research.fetch_building_appeal_history(building["pin"].tolist())
+        except requests.RequestException as e:
+            print(f"  warning: building appeal history lookup failed ({e}), continuing without it",
+                  file=sys.stderr)
         try:
             print("Checking nearby condo sales for a neighborhood comparison...")
             built = pd.to_numeric(chars.get("char_yrblt"), errors="coerce")
@@ -741,7 +825,22 @@ def run_condo(source: dict, args) -> None:
                   file=sys.stderr)
 
     a = analyze(subject, building, building_sales, nbhd_sales, args.target_percentile)
+    decision = None
+    research_data = getattr(args, "research_data", None)
+    if research_data:
+        decision = research.apply_research(
+            research_data, arguments=[research.CONDO_CASE_ARGUMENTS[c["kind"]] for c in a["cases"]],
+            recommended=a["recommended"], current_mv=a["current_mv"],
+            desired_mv=a.get("desired_mv", a["current_mv"]),
+            accept_lower_value=getattr(args, "accept_research_value", False))
+        if a["recommended"]:
+            a["desired_mv"] = decision.desired_mv
     a["related"] = related_pins(subject, building, a, getattr(args, "with_pin", None) or [])
+    if decision and decision.annual_savings is not None and a["related"]:
+        extra = sum(decision.savings(r["current_mv"] - r["desired_mv"]) for r in a["related"])
+        decision.annual_savings += extra
+        decision.notes.append(f"With the other PIN(s) on this appeal: about "
+                              f"${decision.annual_savings:,.0f} a year in all.")
 
     out_dir = Path(args.out_dir) if args.out_dir else Path("output") / assessment_year(
         subject.get("current_value_desc"))
@@ -769,6 +868,12 @@ def run_condo(source: dict, args) -> None:
     narrative = build_condo_narrative(subject, chars, building, building_sales, nbhd_sales, a)
     (out_dir / f"{slug}-appeal-notes.txt").write_text(narrative)
     form_answers = build_condo_form_answers(subject, chars, building_sales, a, args.target_percentile)
+    form_answers = "\n".join([form_answers] + context_lines(page_facts, history, len(building)))
+    if decision:
+        review = research.review_text(decision, research_data)
+        (out_dir / f"{slug}-research-review.txt").write_text(review + "\n")
+        written.append(f"{slug}-research-review.txt")
+        form_answers = review + "\n\n" + form_answers
     (out_dir / f"{slug}-appeal-form-answers.txt").write_text(form_answers + "\n")
     (out_dir / f"{slug}-comparable-pins.txt").write_text(
         build_condo_pins_list(pin_dash, building, building_sales) + "\n")
@@ -784,11 +889,23 @@ def run_condo(source: dict, args) -> None:
         photo_rows.append((f"Subject: {pin_dash} ({subject['street_address']})", photo))
     build_narrative_pdf(out_dir / f"{slug}-appeal-narrative.pdf", pin_dash, narrative, photo_rows)
     written.append(f"{slug}-appeal-narrative.pdf")
-    if a["recommended"]:
+    research.write_research_prompt(
+        out_dir / f"{slug}-research-prompt.md",
+        condo_research_facts(subject, chars, building, building_sales, a, page_facts, history))
+    written.append(f"{slug}-research-prompt.md  <- paste into any chat assistant with web "
+                   "access; save its JSON reply and rerun with --research")
+    if a["recommended"] and (decision is None or decision.allow_filing_prompt):
         write_condo_filing_prompt(out_dir / f"{slug}-claude-filing-prompt.md", subject, a,
-                                  out_dir, slug, nbhd_sales is not None)
+                                  out_dir, slug, nbhd_sales is not None, decision)
         written.append(f"{slug}-claude-filing-prompt.md  <- paste into Claude Desktop to fill in "
                        "the filer in Chrome")
+    else:
+        remove_stale_prompt(out_dir / f"{slug}-claude-filing-prompt.md",
+                            "this run doesn't support filing")
+    for r in a["related"]:
+        remove_stale_prompt(out_dir / f"{r['pin']}-claude-filing-prompt.md",
+                            f"{r['pin_dash']} is on {pin_dash}'s appeal now; filing it "
+                            "separately would file it twice")
 
     print(f"\n{len(building)} PINs in the condominium; {len(building_sales)} arm's-length "
           f"sale(s) in the building since {year - CONDO_SALE_LOOKBACK_YEARS}"

@@ -379,6 +379,9 @@ def house_main(monkeypatch, tmp_path):
         "PIN14": ["99010010020003", SUBJECT_PIN14], "last_appeal_year": [2024, 2025],
         "last_appeal_result": ["Decrease", "No Change"], "ever_reduced_at_bor": [True, False]}))
     monkeypatch.setattr(comps, "fetch_ground_photo", lambda pin: jpeg_bytes(200, 150))
+    import research
+    monkeypatch.setattr(research, "fetch_assessor_page_facts", lambda pin: {
+        "exemptions": {2025: {"Homeowner": "Yes"}}, "tax_code": "99001", "next_reassessment": 2027})
     monkeypatch.chdir(tmp_path)
 
     def run(*argv):
@@ -471,3 +474,70 @@ def test_main_skips_filing_prompt_without_cheaper_comps(house_main, monkeypatch)
 def test_main_warns_that_with_pin_is_condo_only(house_main, capsys):
     house_main("--no-photos", "--no-enrich", "--with-pin", "99-01-001-001-0001")
     assert "--with-pin is only used for condominium PINs" in capsys.readouterr().err
+
+
+# --- research round trip -----------------------------------------------------
+
+def house_reply(**rec):
+    from test_research import reply
+    data = reply(pin=SUBJECT_PIN)
+    data["filing_windows"][0]["filing_type_name"] = "Residential Assessment Appeal"
+    data["accepted_arguments"] = []
+    data["researched_on"] = str(pd.Timestamp.now().date())
+    data["filing_windows"][0].update(opens="2000-01-01", closes="2999-01-01")
+    data["recommendation"].update(rec)
+    return data
+
+
+def test_main_writes_research_prompt(house_main):
+    out = house_main("--no-photos") / "output" / "2026"
+    text = (out / f"{SUBJECT_PIN14}-research-prompt.md").read_text()
+    assert '"kind": "house (class 2 residential)"' in text
+    assert '"comparable_uniformity"' in text
+    assert '"tax_code": "99001"' in text
+
+
+def test_main_applies_research_to_the_filing_prompt(house_main, tmp_path):
+    import json
+    (tmp_path / "r.json").write_text(json.dumps(house_reply(suggested_desired_market_value=399000)))
+    out = house_main("--no-photos", "--research", str(tmp_path / "r.json")) / "output" / "2026"
+    prompt = (out / f"{SUBJECT_PIN14}-claude-filing-prompt.md").read_text()
+    assert "CCAO_APPEAL_RES_2027" in prompt
+    assert "Desired Market Value: **399,000**" in prompt
+    answers = (out / f"{SUBJECT_PIN14}-appeal-form-answers.txt").read_text()
+    assert answers.startswith("=== Research review ===")
+    assert (out / f"{SUBJECT_PIN14}-research-review.txt").exists()
+
+
+def test_main_research_can_block_the_filing_prompt(house_main, tmp_path):
+    import json
+    (tmp_path / "r.json").write_text(json.dumps(house_reply(verdict="do_not_file")))
+    out = house_main("--no-photos", "--research", str(tmp_path / "r.json")) / "output" / "2026"
+    assert not (out / f"{SUBJECT_PIN14}-claude-filing-prompt.md").exists()
+    assert "NOT written" in (out / f"{SUBJECT_PIN14}-research-review.txt").read_text()
+
+
+def test_main_rejects_bad_research_before_any_lookup(house_main, monkeypatch, tmp_path, capsys):
+    (tmp_path / "r.json").write_text('{"schema_version": 1}')
+    monkeypatch.setattr(comps, "fetch_source_property",
+                        lambda pin: pytest.fail("looked up the property before checking research"))
+    with pytest.raises(SystemExit) as exc:
+        house_main("--research", str(tmp_path / "r.json"))
+    assert exc.value.code == 2
+    assert "can't be used" in capsys.readouterr().err
+
+
+def test_main_reports_a_missing_research_file(house_main, tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        house_main("--research", str(tmp_path / "missing.json"))
+    assert "missing.json" in capsys.readouterr().err
+
+
+def test_main_removes_a_stale_filing_prompt_when_research_blocks(house_main, tmp_path):
+    import json
+    out = tmp_path / "output" / "2026"
+    out.mkdir(parents=True)
+    (out / f"{SUBJECT_PIN14}-claude-filing-prompt.md").write_text("from an earlier run")
+    (tmp_path / "r.json").write_text(json.dumps(house_reply(verdict="wait")))
+    house_main("--no-photos", "--research", str(tmp_path / "r.json"))
+    assert not (out / f"{SUBJECT_PIN14}-claude-filing-prompt.md").exists()
