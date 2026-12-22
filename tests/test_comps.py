@@ -452,3 +452,22 @@ def test_reduced_on_appeal_tag_survives_numpy_booleans():
     assert df["ever_reduced_at_bor"].dtype == bool
     assert "reduced on appeal in 2024" in comps.format_comp_line(df.iloc[0], mine)
     assert "-- reduced on appeal" in comps.build_comparables_tab_guidance(df)
+
+
+def test_main_writes_filing_prompt_with_comps_to_select(house_main):
+    out = house_main("--no-photos") / "output" / "2026"
+    text = (out / f"{SUBJECT_PIN14}-claude-filing-prompt.md").read_text()
+    assert "   1. 99-01-001-002-0003\n   2. 99-01-001-002-0001" in text
+    assert '"Overvaluation"' in text           # comp 1 sold below its assessment
+    assert "Comparable Property PIN(s)" in text
+
+
+def test_main_skips_filing_prompt_without_cheaper_comps(house_main, monkeypatch):
+    monkeypatch.setattr(comps, "fetch_comparables", lambda src: [comp_attrs(1, 60000, land_value=20000)])
+    out = house_main("--no-photos", "--no-enrich") / "output" / "2026"
+    assert not (out / f"{SUBJECT_PIN14}-claude-filing-prompt.md").exists()
+
+
+def test_main_warns_that_with_pin_is_condo_only(house_main, capsys):
+    house_main("--no-photos", "--no-enrich", "--with-pin", "99-01-001-001-0001")
+    assert "--with-pin is only used for condominium PINs" in capsys.readouterr().err

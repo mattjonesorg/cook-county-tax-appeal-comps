@@ -563,6 +563,27 @@ def build_comparables_tab_guidance(building_comps: pd.DataFrame, top_n: int = 5)
     return "\n".join(lines)
 
 
+def write_house_filing_prompt(path: Path, my_property: pd.Series, year: str,
+                              building_comps: pd.DataFrame, land_comps: pd.DataFrame,
+                              percentile: float, pdf_path: Path, pins_list_path: Path) -> Path:
+    from filing_prompt import FilingPlan, write_filing_prompt
+    values = suggest_target_values(my_property, building_comps, land_comps, percentile=percentile)
+    reasons = [("Lack of Uniformity/Comparables", UNIFORMITY_EXPLANATION)]
+    if has_sale_evidence(building_comps) or has_sale_evidence(land_comps):
+        reasons.append(("Overvaluation", OVERVALUATION_EXPLANATION))
+    return write_filing_prompt(path, FilingPlan(
+        pin_dash=my_property["PIN14_dash"],
+        address=f"{my_property['street_address']}, {my_property['city_state_zip']}",
+        year=year,
+        current_market_value=values["current_market_value"],
+        desired_market_value=round(values["desired_market_value"]),
+        reasons=reasons,
+        property_use="Single Family",
+        attachments=[("Appeal Narrative", pdf_path), ("Comparable Property PIN(s)", pins_list_path)],
+        comparables_to_select=building_comps.head(5)["PIN14_dash"].tolist(),
+    ))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pin", help="Property Index Number (PIN10/PIN14, with or without dashes)")
@@ -577,6 +598,9 @@ def main():
                               "starting ask than the median); higher is more conservative, "
                               "lower is more aggressive but leans on fewer/more extreme comps; "
                               "50 = median, 0 = the single lowest comp.")
+    parser.add_argument("--with-pin", action="append", default=[], metavar="PIN",
+                         help="Another PIN of the same property to file on the same appeal "
+                              "(e.g. a condo's deeded parking space). Repeatable. Condo PINs only.")
     parser.add_argument("--no-photos", action="store_true",
                          help="Skip fetching Cook County assessor field photos for the narrative "
                               "PDF (faster; the PDF still gets built, just text-only)")
@@ -594,6 +618,9 @@ def main():
     if condo.is_condo(source["attributes"]):
         condo.run_condo(source, args)
         return
+    if args.with_pin:
+        print("  warning: --with-pin is only used for condominium PINs; ignoring it",
+              file=sys.stderr)
 
     my_property = pd.DataFrame([source["attributes"]])
     my_property = add_per_sqft_columns(my_property)
@@ -679,6 +706,12 @@ def main():
     pdf_path = out_dir / f"{pin_slug}-appeal-narrative.pdf"
     build_narrative_pdf(pdf_path, pin_dash, narrative, photo_rows)
 
+    prompt_path = None
+    if not (building_comps.empty and land_comps.empty):
+        prompt_path = write_house_filing_prompt(
+            out_dir / f"{pin_slug}-claude-filing-prompt.md", my_property.iloc[0], year,
+            building_comps, land_comps, args.target_percentile, pdf_path, pins_list_path)
+
     print(f"\n{len(comparables)} comparable properties found within {SEARCH_RADIUS_MILES} mi "
           f"(same class {source['attributes']['BCLASS']}, township, neighborhood, construction).")
     print(f"{len(building_comps)} are cheaper per sq ft of building value than "
@@ -690,7 +723,9 @@ def main():
           f"  {narrative_path}\n"
           f"  {form_answers_path}\n"
           f"  {pins_list_path}\n"
-          f"  {pdf_path}")
+          f"  {pdf_path}"
+          + (f"\n  {prompt_path}  <- paste into Claude Desktop to fill in the filer in Chrome"
+             if prompt_path else ""))
     print(f"\n{form_answers}")
     print(f"\n{narrative}")
 

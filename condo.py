@@ -32,6 +32,7 @@ from pathlib import Path
 import pandas as pd
 import requests
 
+from filing_prompt import CONDO_FILING, FilingPlan, write_filing_prompt
 from comps import (
     AGE_TOLERANCE_YEARS,
     FORM_TEXT_FIELD_MAX_CHARS,
@@ -44,6 +45,7 @@ from comps import (
     build_narrative_pdf,
     fetch_appeal_history,
     fetch_ground_photo,
+    normalize_pin,
     soql_pin_list,
 )
 
@@ -68,6 +70,15 @@ MIN_NEIGHBORHOOD_SALES = 5
 # An in-building PIN valued more than this much above the building's median
 # assessed value per 1% of ownership is out of line with its neighbors.
 IN_BUILDING_TOLERANCE = 0.01
+
+# The Board of Review's appeal checklist (D3 Appeal Checklist, 9-18-2023,
+# "Condominium appeals at the Board of Review") bases condo appeals on sales
+# in the subject's own building in the past 3 years, or an appraisal when
+# sales are few, and allows a uniformity analysis only for buildings of this
+# many units or fewer.
+BOR_CONDO_UNIFORMITY_MAX_UNITS = 4
+BOR_CHECKLIST_URL = ("https://www.cookcountyboardofreview.com/sites/g/files/ywwepo261/files/"
+                     "document/file/2023-09/D3_Appeal_Checklist_9-18-2023.pdf")
 
 CONDO_OVERVALUATION_EXPLANATION = "Building sales imply lower value"
 CONDO_UNIFORMITY_EXPLANATION = "Nearby condos assessed lower vs sales"
@@ -358,6 +369,16 @@ def analyze(subject: dict, building: pd.DataFrame, building_sales: pd.DataFrame,
         result["recommended"] = best["desired_mv"] < current_mv
     else:
         result["recommended"] = False
+    n_units = int((~building["is_parking_space"] & ~building["is_common_area"]).sum())
+    result["n_units"] = n_units
+    kinds = {c["kind"] for c in result["cases"]}
+    # Comparing against other buildings is the only argument, and the Board of
+    # Review doesn't accept that for a building this size.
+    result["weak_at_bor"] = bool(
+        result["recommended"] and kinds == {"neighborhood_uniformity"}
+        and n_units > BOR_CONDO_UNIFORMITY_MAX_UNITS
+    )
+    result["related"] = []
     result["sales_above_assessment"] = bool(
         not building_sales.empty and result.get("building_ratio", 1) < 1
     )
@@ -451,6 +472,15 @@ def build_condo_narrative(subject: dict, chars: dict, building: pd.DataFrame,
 
     if "matched_sales" in a and not any(c["kind"] == "neighborhood_uniformity" for c in a["cases"]):
         lines += ["(Context, not an argument for a reduction:)"] + neighborhood_lines(subject, chars, a)
+
+    if a["related"] and a["recommended"]:
+        lines.append("This appeal also covers the other PIN(s) of the same property. The same "
+                     "building evidence applies to each, in proportion to its ownership share:")
+        lines.append("")
+        lines += [f"* {r['pin_dash']} ({r['label']}, {_pct(r['share'])} share): Assessor's "
+                  f"${r['current_mv']:,.0f}; requested ${r['desired_mv']:,.0f}."
+                  for r in a["related"]]
+        lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -473,6 +503,50 @@ def neighborhood_lines(subject: dict, chars: dict, a: dict) -> list[str]:
             f"{row['sale_date']:%b %Y} sale of {row['units']}: {row['assessment_to_sale_ratio']:.0%}")
     lines.append("")
     return lines
+
+
+def condo_reasons(kinds: set[str]) -> list[tuple[str, str]]:
+    """The filer's "Reason(s) for Appeal" checkboxes, with their Explain text."""
+    reasons = []
+    if "overvaluation" in kinds:
+        reasons.append(("Overvaluation", CONDO_OVERVALUATION_EXPLANATION))
+    if kinds & {"in_building", "neighborhood_uniformity"}:
+        text = CONDO_IN_BUILDING_EXPLANATION if "in_building" in kinds else CONDO_UNIFORMITY_EXPLANATION
+        reasons.append(("Lack of Uniformity/Comparables", text))
+    return reasons
+
+
+def write_condo_filing_prompt(path: Path, subject: dict, a: dict, out_dir: Path, slug: str,
+                              wrote_neighborhood: bool) -> Path:
+    kinds = {c["kind"] for c in a["cases"]}
+    attachments = [
+        ("Appeal Narrative", out_dir / f"{slug}-appeal-narrative.pdf"),
+        ("Comparable Property PIN(s)", out_dir / f"{slug}-comparable-pins.txt"),
+        ("a supporting-documents or \"other\" slot", out_dir / f"{slug}-building-sales.csv"),
+    ]
+    if "neighborhood_uniformity" in kinds and wrote_neighborhood:
+        attachments.append(("a supporting-documents or \"other\" slot",
+                            out_dir / f"{slug}-neighborhood-sales.csv"))
+    notes = ["This PIN is a condominium unit or parking space. The Assessor values the whole "
+             "building and splits it by ownership share, so the evidence is about the "
+             "building, not square footage."]
+    unitno = subject.get("UNITNO")
+    unit = f" unit {unitno}" if unitno and unitno not in subject["street_address"] else ""
+    return write_filing_prompt(path, FilingPlan(
+        pin_dash=subject["PIN14_dash"],
+        address=f"{subject['street_address']}{unit}, {subject.get('city_state_zip') or ''}".rstrip(", "),
+        year=assessment_year(subject.get("current_value_desc")),
+        current_market_value=a["current_mv"],
+        desired_market_value=round(a["desired_mv"]),
+        reasons=condo_reasons(kinds),
+        property_use="the condominium option (this is a class 299 residential condominium); "
+                     "if there isn't one, ask me",
+        attachments=attachments,
+        notes=notes,
+        filing_type=CONDO_FILING,
+        additional_pins=[(r["pin_dash"], r["label"], r["current_mv"], round(r["desired_mv"]))
+                         for r in a["related"]],
+    ))
 
 
 def build_condo_form_answers(subject: dict, chars: dict, building_sales: pd.DataFrame,
@@ -520,6 +594,18 @@ def build_condo_form_answers(subject: dict, chars: dict, building_sales: pd.Data
 
     percentile_label = "median" if percentile == 50 else f"{percentile:g}th percentile"
     kinds = {c["kind"] for c in a["cases"]}
+    if a.get("weak_at_bor"):
+        lines += [
+            "RECOMMENDATION: possible, but WEAK. The only argument is that nearby condo buildings "
+            "are assessed lower relative to their sales. The Board of Review's appeal checklist "
+            "bases condo appeals on sales in your own building (or an appraisal when there are "
+            f"few), and allows a uniformity analysis only for buildings of "
+            f"{BOR_CONDO_UNIFORMITY_MAX_UNITS} units or fewer; this building has {a['n_units']}. "
+            "Expect the Board to reject this argument. The Assessor may weigh it differently. "
+            "A professional appraisal is the stronger route if you think the unit is overvalued.",
+            f"  (checklist: {BOR_CHECKLIST_URL})",
+            "",
+        ]
     lines += [
         f"Fair Market Value (shown by the county, read-only): ${a['current_mv']:,.0f}",
         "",
@@ -530,12 +616,7 @@ def build_condo_form_answers(subject: dict, chars: dict, building_sales: pd.Data
         + ". Round it to a number you're comfortable arguing for.)",
         "",
     ]
-    reasons = []
-    if "overvaluation" in kinds:
-        reasons.append(("Overvaluation", CONDO_OVERVALUATION_EXPLANATION))
-    if kinds & {"in_building", "neighborhood_uniformity"}:
-        text = CONDO_IN_BUILDING_EXPLANATION if "in_building" in kinds else CONDO_UNIFORMITY_EXPLANATION
-        reasons.append(("Lack of Uniformity/Comparables", text))
+    reasons = condo_reasons(kinds)
     lines.append("Reason(s) for Appeal: check " + " and ".join(f'"{r}"' for r, _ in reasons))
     lines.append("")
     for reason, text in reasons:
@@ -545,8 +626,8 @@ def build_condo_form_answers(subject: dict, chars: dict, building_sales: pd.Data
         lines += [
             "CAUTION: sales in this building came in ABOVE the Assessor's value, and the Board "
             "of Review can raise an assessment as well as lower it. The case here rests on "
-            "uniformity with neighboring buildings, which is sound, but expect the Board to "
-            "weigh those sales.",
+            "comparison with other buildings, not on this building's own sales, and the Board "
+            "will weigh those sales.",
             "",
         ]
     lines += [
@@ -560,9 +641,21 @@ def build_condo_form_answers(subject: dict, chars: dict, building_sales: pd.Data
         "residential condominium).",
         "Field Check Request: No.",
         "",
+        f"Which filer: the Assessor's \"{CONDO_FILING}\" filing type (under Available Filings), "
+        "not the Residential one. Check the Close Date shown for your township before starting: "
+        "the site keeps offering \"Start Filing\" after it has passed.",
+        "",
+    ]
+    if a["related"]:
+        lines.append("Put these PINs of the same property on the same appeal (Additional PINs):")
+        lines += [f"  {r['pin_dash']} ({r['label']}): Fair Market Value ${r['current_mv']:,.0f}, "
+                  f"Desired ${r['desired_mv']:,.0f}" for r in a["related"]]
+        return "\n".join(lines)
+    lines += [
         "If you own a deeded parking space (or a unit) in the same building on a separate PIN, "
-        "run this tool for that PIN too and file it with the same evidence: the same building "
-        "value applies to every PIN in the condominium.",
+        "rerun with --with-pin <that PIN> so it goes on the same appeal: the Board of Review "
+        "wants all PINs of one property on one complaint, and the same building evidence "
+        "applies to each.",
     ]
     return "\n".join(lines)
 
@@ -586,6 +679,36 @@ def build_condo_pins_list(pin_dash: str, building: pd.DataFrame,
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
+
+def related_pins(subject: dict, building: pd.DataFrame, a: dict, raw_pins: list[str]) -> list[dict]:
+    """Other PINs of the same property (a deeded parking space, say), to file
+    on the same appeal. Every PIN in a condominium shares the building's
+    value, so each gets the subject's requested reduction in proportion."""
+    factor = a["desired_mv"] / a["current_mv"] if a["recommended"] else 1.0
+    by_pin = building.set_index("pin")
+    related = []
+    for raw in raw_pins:
+        try:
+            pin14 = normalize_pin(raw).replace("-", "")
+        except ValueError as e:
+            print(f"  warning: --with-pin {raw}: {e}; ignoring it", file=sys.stderr)
+            continue
+        if pin14 == subject["PIN14"] or pin14 in {r["pin"] for r in related}:
+            continue
+        if pin14 not in by_pin.index:
+            print(f"  warning: --with-pin {raw} isn't in this condominium; ignoring it",
+                  file=sys.stderr)
+            continue
+        row = by_pin.loc[pin14]
+        kind = "parking space" if row["is_parking_space"] else "unit"
+        current = row["CURRENTVALUE_TOTAL"] / RESIDENTIAL_ASSESSMENT_LEVEL
+        related.append({
+            "pin": pin14, "pin_dash": row["PIN14_dash"], "share": row["proration_rate"],
+            "label": f"{kind} {row['UNITNO']}" if pd.notna(row["UNITNO"]) and row["UNITNO"] else kind,
+            "current_mv": current, "desired_mv": current * factor,
+        })
+    return related
+
 
 def run_condo(source: dict, args) -> None:
     subject = dict(source["attributes"])
@@ -618,6 +741,7 @@ def run_condo(source: dict, args) -> None:
                   file=sys.stderr)
 
     a = analyze(subject, building, building_sales, nbhd_sales, args.target_percentile)
+    a["related"] = related_pins(subject, building, a, getattr(args, "with_pin", None) or [])
 
     out_dir = Path(args.out_dir) if args.out_dir else Path("output") / assessment_year(
         subject.get("current_value_desc"))
@@ -660,6 +784,11 @@ def run_condo(source: dict, args) -> None:
         photo_rows.append((f"Subject: {pin_dash} ({subject['street_address']})", photo))
     build_narrative_pdf(out_dir / f"{slug}-appeal-narrative.pdf", pin_dash, narrative, photo_rows)
     written.append(f"{slug}-appeal-narrative.pdf")
+    if a["recommended"]:
+        write_condo_filing_prompt(out_dir / f"{slug}-claude-filing-prompt.md", subject, a,
+                                  out_dir, slug, nbhd_sales is not None)
+        written.append(f"{slug}-claude-filing-prompt.md  <- paste into Claude Desktop to fill in "
+                       "the filer in Chrome")
 
     print(f"\n{len(building)} PINs in the condominium; {len(building_sales)} arm's-length "
           f"sale(s) in the building since {year - CONDO_SALE_LOOKBACK_YEARS}"

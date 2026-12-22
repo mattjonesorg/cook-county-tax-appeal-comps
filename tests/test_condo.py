@@ -604,3 +604,129 @@ def test_fetch_sales_reads_parcel_count(http_get):
          "doc_no": "D1", "num_parcels_sale": None},
     ]))
     assert condo._fetch_sales("x")["num_parcels_sale"].tolist() == [2.0, 1.0]
+
+
+def test_run_condo_writes_filing_prompt_when_recommended(condo_run):
+    out = condo_run(no_photos=True) / "output" / "2026"
+    text = (out / f"{SUBJECT}-claude-filing-prompt.md").read_text()
+    assert condo.CONDO_UNIFORMITY_EXPLANATION in text
+    assert "(100 TEST ST 1A, CHICAGO, 60600)" in text       # unit already in the address
+    assert f"{SUBJECT}-neighborhood-sales.csv" in text
+    assert "condominium option" in text
+
+
+def test_run_condo_skips_filing_prompt_when_not_recommended(condo_run, monkeypatch):
+    monkeypatch.setattr(condo, "fetch_neighborhood_sales",
+                        lambda subject, pins, year, built: make_nbhd_sales({2025: [0.92] * 5}))
+    out = condo_run(no_photos=True) / "output" / "2026"
+    assert not (out / f"{SUBJECT}-claude-filing-prompt.md").exists()
+
+
+def test_condo_filing_prompt_without_unit_or_neighborhood_file(tmp_path):
+    b = make_building()
+    sales = make_building_sales(b, [("2025-01-01", [UNIT_B], 240000.0)])
+    a = condo.analyze(subject_attrs(), b, sales, None, 25)
+    path = condo.write_condo_filing_prompt(tmp_path / "p.md", subject_attrs(UNITNO="9Z", city_state_zip=None),
+                                           a, tmp_path, SUBJECT, False)
+    text = path.read_text()
+    assert "(100 TEST ST 1A unit 9Z)" in text
+    assert '"Overvaluation"' in text
+    assert "neighborhood-sales.csv" not in text
+
+
+# --- Board of Review strength and related PINs --------------------------------
+
+def big_building(n_units=6):
+    """make_building plus extra units, so the building is over the BOR's 4-unit line."""
+    b = make_building()
+    extra = []
+    for i in range(n_units - 3):
+        pin = f"{PIN10}20{i:02d}"
+        extra.append({**b.iloc[1].to_dict(), "pin": pin, "PIN14_dash": dash(pin), "UNITNO": f"9{i}",
+                      "proration_rate": 0.0, "CURRENTVALUE_TOTAL": 0.0, "assessed_per_1pct": None})
+    return pd.concat([b, pd.DataFrame(extra)], ignore_index=True)
+
+
+def test_neighborhood_only_case_in_big_building_is_weak_at_bor():
+    b = big_building(6)
+    sales = make_building_sales(make_building(), [("2025-04-01", [UNIT_B], 330000.0)])
+    a = condo.analyze(subject_attrs(), b, sales, make_nbhd_sales({2025: [0.80] * 5}), 25)
+    assert a["n_units"] == 6 and a["weak_at_bor"] is True
+    text = condo.build_condo_form_answers(subject_attrs(), CHARS, sales, a, 25)
+    assert "RECOMMENDATION: possible, but WEAK" in text
+    assert "this building has 6" in text
+
+
+def test_neighborhood_case_in_small_building_is_not_weak():
+    b = make_building()                                   # 3 units
+    sales = make_building_sales(b, [("2025-04-01", [UNIT_B], 330000.0)])
+    a = condo.analyze(subject_attrs(), b, sales, make_nbhd_sales({2025: [0.80] * 5}), 25)
+    assert a["weak_at_bor"] is False
+    assert "WEAK" not in condo.build_condo_form_answers(subject_attrs(), CHARS, sales, a, 25)
+
+
+def test_overvaluation_case_is_not_weak_even_in_big_building():
+    b = big_building(6)
+    sales = make_building_sales(make_building(), [("2025-01-01", [UNIT_B], 240000.0)])
+    a = condo.analyze(subject_attrs(), b, sales, None, 25)
+    assert a["weak_at_bor"] is False
+
+
+def test_related_pins_scale_with_the_subjects_reduction(capsys):
+    b = make_building()
+    a = {"recommended": True, "desired_mv": 270000.0, "current_mv": 300000.0}
+    related = condo.related_pins(subject_attrs(), b, a, [
+        dash(PARK_1), PARK_1,               # duplicate
+        dash(SUBJECT),                      # the subject itself
+        "99-99-999-999-9999",               # another building
+        "123",                              # not a PIN
+    ])
+    assert len(related) == 1
+    assert related[0]["label"] == "parking space P1"
+    assert related[0]["desired_mv"] == pytest.approx(9000)        # 10,000 * 0.9
+    err = capsys.readouterr().err
+    assert "isn't in this condominium" in err and "does not look like a 14-digit PIN" in err
+
+
+def test_related_pins_unchanged_when_not_recommended():
+    b = make_building()
+    b.loc[b["pin"] == UNIT_B, "UNITNO"] = None
+    related = condo.related_pins(subject_attrs(), b, {"recommended": False}, [UNIT_B])
+    assert related[0]["label"] == "unit"
+    assert related[0]["desired_mv"] == related[0]["current_mv"]
+
+
+def test_related_pins_in_narrative_form_answers_and_prompt(tmp_path):
+    b = make_building()
+    sales = make_building_sales(b, [("2025-01-01", [UNIT_B], 240000.0)])
+    a = condo.analyze(subject_attrs(), b, sales, None, 50)
+    a["related"] = condo.related_pins(subject_attrs(), b, a, [PARK_1])
+    narrative = condo.build_condo_narrative(subject_attrs(), CHARS, b, sales, None, a)
+    assert f"* {dash(PARK_1)} (parking space P1, 1.00% share): Assessor's $10,000; requested $8,000." in narrative
+    answers = condo.build_condo_form_answers(subject_attrs(), CHARS, sales, a, 50)
+    assert f"{dash(PARK_1)} (parking space P1): Fair Market Value $10,000, Desired $8,000" in answers
+    assert "--with-pin" not in answers
+    prompt = condo.write_condo_filing_prompt(tmp_path / "p.md", subject_attrs(), a, tmp_path,
+                                             SUBJECT, False).read_text()
+    assert f"**{dash(PARK_1)}** (parking space P1): county value about $10,000, desired 8,000" in prompt
+    assert "Combined: county value about $310,000, desired 248,000" in prompt
+    assert '"Condo/Coop Assessment Appeal (2026)"' in prompt
+
+
+def test_form_answers_without_related_suggest_with_pin():
+    b = make_building()
+    sales = make_building_sales(b, [("2025-01-01", [UNIT_B], 240000.0)])
+    a = condo.analyze(subject_attrs(), b, sales, None, 50)
+    text = condo.build_condo_form_answers(subject_attrs(), CHARS, sales, a, 50)
+    assert "rerun with --with-pin" in text
+    assert "Condo/Coop Assessment Appeal" in text
+
+
+def test_run_condo_with_related_pin(condo_run, monkeypatch, tmp_path):
+    monkeypatch.setattr(condo, "fetch_building_sales", lambda building, year: make_building_sales(
+        make_building(), [("2025-01-01", [UNIT_B], 240000.0)]))
+    args = argparse.Namespace(no_enrich=True, no_photos=True, out_dir=None, target_percentile=25,
+                              with_pin=[dash(PARK_2)])
+    condo.run_condo({"attributes": subject_attrs(), "geometry": {}}, args)
+    prompt = (tmp_path / "output" / "2026" / f"{SUBJECT}-claude-filing-prompt.md").read_text()
+    assert f"**{dash(PARK_2)}** (parking space P2)" in prompt
